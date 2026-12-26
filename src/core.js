@@ -103,17 +103,39 @@ function variants(value) {
   }
   return [...out];
 }
-// Second pass: read escapes (%41, \\u0041, \\x41, &#65;), then compare letters and digits only, in lower case.
-// That catches spacing, line breaks, separators, changed case and UTF-16.
-const TOKEN = /%([0-9a-f]{2})|\\u00([0-9a-f]{2})|\\x([0-9a-f]{2})|&#x0*([0-9a-f]{2});|&#0*(\d{2,3});|[^]/gi;
-function simplify(s) {
-  const chars = []; const from = []; const to = [];
-  for (const m of s.matchAll(TOKEN)) {
-    const hex = m[1] || m[2] || m[3] || m[4];
-    const c = (hex ? String.fromCharCode(parseInt(hex, 16)) : m[5] ? String.fromCharCode(Number(m[5]) & 255) : m[0]).toLowerCase();
-    if (/[a-z0-9\u0080-\u00ff]/.test(c)) { chars.push(c); from.push(m.index); to.push(m.index + m[0].length); }
+// Second pass: read escapes (%41, \u0041, \x41, &#65;), then compare letters and digits only, in lower case.
+// That catches spacing, line breaks, separators, changed case and UTF-16. Works on bytes, one per character.
+const ESCAPE = /%([0-9a-f]{2})|\\x([0-9a-f]{2})|\\u(d[89ab][0-9a-f]{2})\\u(d[c-f][0-9a-f]{2})|\\u([0-9a-f]{4})|&#x([0-9a-f]{1,8});|&#(\d{1,8});/iy;
+function simplify(s, keepAll = false) {
+  const out = Buffer.allocUnsafe(s.length); const from = new Uint32Array(s.length); const to = new Uint32Array(s.length);
+  let n = 0;
+  const add = (byte, a, b) => {
+    let c = byte;
+    if (!keepAll) {
+      if ((c >= 65 && c <= 90) || (c >= 0xc0 && c <= 0xde && c !== 0xd7)) c += 32;
+      if (!((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c >= 0x80)) return;
+    }
+    out[n] = c; from[n] = a; to[n] = b; n++;
+  };
+  for (let i = 0; i < s.length;) {
+    const c = s.charCodeAt(i);
+    if (c === 37 || c === 92 || c === 38) { // % \ &
+      ESCAPE.lastIndex = i;
+      const m = ESCAPE.exec(s);
+      if (m) {
+        const end = i + m[0].length;
+        if (m[1] || m[2]) add(parseInt(m[1] || m[2], 16), i, end);
+        else {
+          const point = m[3] ? 0x10000 + ((parseInt(m[3], 16) & 1023) << 10) + (parseInt(m[4], 16) & 1023)
+            : m[7] ? Number(m[7]) : parseInt(m[5] || m[6], 16);
+          for (const byte of Buffer.from(point <= 0x10ffff ? String.fromCodePoint(point) : '')) add(byte, i, end);
+        }
+        i = end; continue;
+      }
+    }
+    add(c, i, i + 1); i++;
   }
-  return { text: chars.join(''), from, to };
+  return { text: out.latin1Slice(0, n), from, to };
 }
 function base32(buf) {
   const bits = [...buf].map((b) => b.toString(2).padStart(8, '0')).join('');
@@ -128,28 +150,37 @@ function disguises(value) {
 // Only whole values are blanked, never parts. Blanking parts would let an agent guess a secret
 // one character at a time by watching which guesses disappear.
 function makeRedactor(values) {
-  const simple = [...new Set(values.filter((v) => v && v.length >= 6).flatMap(disguises)
-    .map((v) => simplify(Buffer.from(v, 'utf8').toString('latin1')).text))].filter((v) => v.length >= 6);
-  const second = (s) => {
-    if (!simple.length) return s;
-    const n = simplify(s); const hits = [];
-    for (const v of simple) for (let i = n.text.indexOf(v); i >= 0; i = n.text.indexOf(v, i + 1)) hits.push([n.from[i], n.to[i + v.length - 1]]);
+  const used = [...new Set(values.filter((v) => v && v.length >= 6))];
+  const bytes = (v) => Buffer.from(v, 'utf8').toString('latin1');
+  // Some servers answer in Latin-1, where an accented letter is one byte instead of two.
+  const latin = used.filter((v) => /[\u0080-\u00ff]/.test(v) && !/[^\u0000-\u00ff]/.test(v));
+  const long = (list) => [...new Set(list)].filter((v) => v.length >= 6);
+  const needles = long([...used.flatMap(variants).map(bytes), ...latin]).sort((a, b) => b.length - a.length);
+  const simple = long([...used.flatMap(disguises).map(bytes), ...latin].map((v) => simplify(v).text));
+  // Values with few letters and digits are compared with everything kept, after reading the escapes.
+  const symbols = used.map(bytes).filter((v) => simplify(v).text.length < 6);
+  const pass = (s, wanted, keepAll) => {
+    if (!wanted.length) return s;
+    const n = simplify(s, keepAll); const hits = [];
+    for (const v of wanted) for (let i = n.text.indexOf(v); i >= 0; i = n.text.indexOf(v, i + 1)) hits.push([n.from[i], n.to[i + v.length - 1]]);
     if (!hits.length) return s;
     hits.sort((a, b) => a[0] - b[0]);
-    let out = ''; let at = 0;
-    for (const [a, b] of hits) { if (a >= at) out += s.slice(at, a) + MARK; else if (b <= at) continue; at = Math.max(at, b); }
-    return out + s.slice(at);
+    const out = []; let at = 0;
+    for (const [a, b] of hits) { if (a >= at) out.push(s.slice(at, a), MARK); else if (b <= at) continue; at = Math.max(at, b); }
+    out.push(s.slice(at));
+    return out.join('');
   };
-  const needles = [...new Set(values.filter((v) => v && v.length >= 6).flatMap(variants))]
-    .map((v) => Buffer.from(v, 'utf8').toString('latin1')).filter((v) => v.length >= 6)
-    .sort((a, b) => b.length - a.length);
-  const raw = (s) => second(needles.reduce((acc, n) => acc.split(n).join(MARK), s));
+  const raw = (s) => pass(pass(needles.reduce((acc, n) => acc.split(n).join(MARK), s), symbols, true), simple, false);
   return {
     buffer: (b) => Buffer.from(raw(b.toString('latin1')), 'latin1'),
-    text: (s) => Buffer.from(raw(Buffer.from(String(s), 'utf8').toString('latin1')), 'latin1').toString('utf8'),
+    text: (s) => Buffer.from(raw(bytes(String(s))), 'latin1').toString('utf8'),
+    finds: (s) => { const b = bytes(String(s)); return raw(b) !== b; },
   };
 }
-const sensitiveValues = (s, fields) => [s.value, s.password, s.totp && s.totp.secret, fields.totp, fields.basic];
+// A 2FA code is short, so it is blanked only where it was really sent. Otherwise an agent could find the
+// current code by asking a server to repeat all possible ones.
+const sensitiveValues = (s, fields, op) => [s.value, s.password, s.totp && s.totp.secret,
+  (op === 'login' || [...s.headers, ...s.env].some((t) => t.includes('{{totp}}'))) && fields.totp, fields.basic];
 
 // ---------- rules ----------
 const NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
@@ -261,8 +292,16 @@ function argMatches(rule, arg) {
   if (!rule.includes('*')) return rule === arg;
   if (rule.startsWith('*') && arg.startsWith('-')) return false; // a wildcard must not turn into an option
   if (arg.split('/').includes('..')) return false;
-  const re = rule.split('*').map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[^]*');
-  return new RegExp(`^${re}$`).test(arg);
+  // No regular expression here: with several * it could take hours on a crafted argument.
+  const parts = rule.split('*'); const first = parts.shift(); const last = parts.pop();
+  if (arg.length < first.length + last.length || !arg.startsWith(first) || !arg.endsWith(last)) return false;
+  let at = first.length; const end = arg.length - last.length;
+  for (const p of parts) {
+    const i = arg.indexOf(p, at);
+    if (i < 0 || i + p.length > end) return false;
+    at = i + p.length;
+  }
+  return true;
 }
 
 // Nobody but root may be able to change the file, otherwise an agent could swap the program and take the secret.
@@ -273,16 +312,34 @@ function rootOnly(file) {
   return parts.every((p) => { const st = fs.statSync(p); return st.uid === 0 && !(st.mode & 0o022); });
 }
 
+// Paths can hide inside an argument: --config=/x, -C/x, @/x, a:/x. Commands run in /, so relative names count from there.
+function pathsIn(arg) {
+  const out = new Set([arg]);
+  for (const p of arg.split(/[=:,;\s"']+/)) {
+    if (p.includes('/')) out.add(p);
+    if (/^[-@]/.test(p)) for (let i = 1; i <= Math.min(p.indexOf('/'), 64); i++) out.add(p.slice(i));
+  }
+  if (out.size > 500) fail('denied', 'too many paths in one argument');
+  return [...out].map((p) => path.resolve('/', p));
+}
+// For something that does not exist (an API route, for example) the nearest folder that does exist counts,
+// or an agent could create the file just after this check.
+function safePath(file) {
+  for (let p = file; ; p = path.dirname(p)) {
+    try { return rootOnly(p); } catch (e) {
+      if (!['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code) || p === '/') throw e;
+    }
+  }
+}
+
 function checkCommand(s, argv) {
+  if (argv.reduce((n, a) => n + a.length, 0) > 100e3) fail('denied', 'the command is too long');
   const rule = s.commands.find((r) => r.length === argv.length && r.every((a, i) => argMatches(a, argv[i])));
   if (!rule) fail('denied', 'this command is not on the list for this secret');
   argv.forEach((a, i) => {
     if (a.includes('\0')) fail('denied', 'invalid character in the command');
-    let ok; // commands run in /, so relative names count from there
-    try { ok = rootOnly(path.resolve('/', a)); } catch (e) {
-      if (i > 0 && ['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code)) return; // an argument that merely looks like a path, such as an API route
-      fail('denied', `cannot check ${a}`);
-    }
+    let ok;
+    try { ok = i === 0 ? rootOnly(a) : pathsIn(a).every(safePath); } catch (e) { if (e instanceof VaultError) throw e; fail('denied', `cannot check ${a}`); }
     if (!ok) fail('denied', `${a} can be changed by non-root users, so it may not receive a secret`);
   });
 }

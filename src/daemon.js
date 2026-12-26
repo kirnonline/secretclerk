@@ -15,6 +15,13 @@ const { createProxy } = require('./proxy');
 const { fail } = core;
 const LIMIT = 5 * 1024 * 1024;
 const APPROVAL_TTL = 10 * 60e3;
+const PER_MINUTE = 300; // requests of one agent
+const MAX_RUNNING = 8; // requests of one agent at the same time
+const MAX_RUNNING_ALL = 16;
+const MAX_REFUSALS = 3; // after this many in a row the owner is left alone for a while
+const LOG_FILE = 5e6; const LOG_TOTAL = 200e6; const LOG_DAYS = 90;
+// The local proxy passes bodies as they are, the socket as base64.
+const bytes = (b) => (Buffer.isBuffer(b) ? b : Buffer.from(b || '', 'base64'));
 const sha = (s) => crypto.createHash('sha256').update(s).digest('hex');
 
 class Vault {
@@ -30,6 +37,10 @@ class Vault {
     this.jars = new Map(); // agent + secret -> login cookies, memory only
     this.watchers = new Set();
     this.authQueue = Promise.resolve();
+    this.running = new Map(); // agent -> requests being handled
+    this.rates = new Map(); // agent -> { from, count }
+    this.refusals = new Map(); // agent -> { count, until }
+    this.logBytes = null; // size of the older log files
   }
 
   // ----- storage -----
@@ -45,9 +56,29 @@ class Vault {
     const before = structuredClone(this.data);
     try { const r = change(this.data); this.save(); return r; } catch (e) { this.data = before; throw e; }
   }
+  // Old log files are kept, so an agent cannot push its traces out by making many requests.
+  oldLogs() {
+    const dir = path.dirname(this.logFile);
+    return fs.readdirSync(dir).filter((f) => /^audit[-.].*jsonl/.test(f) && f !== path.basename(this.logFile))
+      .map((f) => { const file = path.join(dir, f); const st = fs.statSync(file); return { file, size: st.size, time: st.mtimeMs }; }).sort((x, y) => x.time - y.time);
+  }
   audit(entry) {
-    try { if (fs.statSync(this.logFile).size > 5e6) fs.renameSync(this.logFile, `${this.logFile}.1`); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    try {
+      if (fs.statSync(this.logFile).size > LOG_FILE) {
+        fs.renameSync(this.logFile, path.join(path.dirname(this.logFile), `audit-${Date.now()}-${crypto.randomBytes(3).toString('hex')}.jsonl`));
+        for (const l of this.oldLogs()) if (l.time < Date.now() - LOG_DAYS * 86400e3) fs.rmSync(l.file);
+        this.logBytes = null;
+      }
+    } catch (e) { if (e.code !== 'ENOENT') throw e; }
     fs.appendFileSync(this.logFile, `${JSON.stringify({ time: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+  }
+  readLog(count) {
+    let lines = [];
+    for (const file of [this.logFile, ...this.oldLogs().map((l) => l.file).reverse()]) {
+      if (lines.length >= count) break;
+      if (fs.existsSync(file)) lines = [...fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean), ...lines];
+    }
+    return lines.slice(-count).map((l) => JSON.parse(l));
   }
 
   // ----- owner -----
@@ -159,6 +190,8 @@ class Vault {
         this.audit({ event: m.allow ? 'approved' : 'refused', agent: p.agent, secret: p.secret, what: p.what, windowMs: windowMs || undefined });
         if (m.allow && windowMs) this.windows.set(JSON.stringify([p.agent, p.secret]), Date.now() + windowMs);
         else if (m.allow) this.once.set(p.key, Date.now() + APPROVAL_TTL);
+        const r = this.refusals.get(p.agent) || { count: 0 };
+        if (m.allow) this.refusals.delete(p.agent); else this.refusals.set(p.agent, { count: r.count + 1, until: Date.now() + APPROVAL_TTL });
         this.settle(m.id, !!m.allow);
         return {};
       }
@@ -171,8 +204,12 @@ class Vault {
           return {};
         })();
       case 'log': {
-        const lines = fs.existsSync(this.logFile) ? fs.readFileSync(this.logFile, 'utf8').trim().split('\n') : [];
-        return lines.slice(-Math.min(Number(m.count) || 30, 1000)).map((l) => JSON.parse(l));
+        if (m.clear) {
+          for (const l of this.oldLogs()) fs.rmSync(l.file);
+          this.logBytes = null;
+          this.audit({ event: 'older log files removed' });
+        }
+        return this.readLog(Math.min(Math.max(Number(m.count) || 30, 1), 20000));
       }
       default: return fail('error', 'unknown request');
     }
@@ -198,6 +235,10 @@ class Vault {
   async waitForOwner({ key, agent, secret, what, detail, waitMs, gone }) {
     let entry = [...this.pending].find(([, p]) => p.key === key);
     if (!entry) {
+      if (what.length > 2000) fail('denied', 'the address or command is too long to show to the owner');
+      const no = this.refusals.get(agent);
+      if (no && no.until <= Date.now()) this.refusals.delete(agent);
+      else if (no && no.count >= MAX_REFUSALS) fail('denied', `the owner refused ${no.count} requests in a row. Do not ask again now; tell the user what you need`);
       if ([...this.pending.values()].filter((p) => p.agent === agent).length >= 10) fail('denied', 'too many requests are already waiting for approval');
       const id = crypto.randomBytes(4).toString('hex');
       const p = { key, agent, secret, what, detail, waiters: new Set() };
@@ -230,6 +271,7 @@ class Vault {
     const g = this.agent(agent) && Object.hasOwn(this.agent(agent).secrets, name) ? this.agent(agent).secrets[name] : null;
     // Same answer for "does not exist" and "not yours".
     if (!g || !this.secret(name)) fail('denied', `no access to a secret called ${core.printable(name)}`);
+    if (g.suspended) fail('denied', `access to ${name} is suspended, because a request contained the secret itself. The owner can give access again`);
     if (g.expires && g.expires <= Date.now()) fail('denied', `access to ${name} has expired`);
     if (g.uses !== null && g.uses <= 0) fail('denied', `access to ${name} is used up`);
     return this.secret(name);
@@ -239,23 +281,59 @@ class Vault {
     return Object.entries(this.agent(agent).secrets).filter(([n]) => this.secret(n)).map(([n, g]) => ({
       ...core.publicView(n, this.secret(n)),
       baseUrl: this.proxyUrl && this.secret(n).origins.length === 1 ? `${this.proxyUrl}/${n}` : undefined, expires: g.expires, usesLeft: g.uses,
-      expired: !!((g.expires && g.expires <= Date.now()) || (g.uses !== null && g.uses <= 0)),
+      expired: !!(g.suspended || (g.expires && g.expires <= Date.now()) || (g.uses !== null && g.uses <= 0)),
     }));
+  }
+
+  // Counts a request until its answer is delivered. Returns the function that ends it.
+  begin(agent) {
+    const now = Date.now(); let r = this.rates.get(agent);
+    if (!r || now - r.from > 60e3) { r = { from: now, count: 0 }; this.rates.set(agent, r); }
+    r.count++;
+    if (r.count > PER_MINUTE) {
+      if (r.count === PER_MINUTE + 1) this.audit({ event: 'too many requests', agent });
+      fail('busy', `more than ${PER_MINUTE} requests in a minute, wait a moment`);
+    }
+    if (this.logBytes === null) this.logBytes = this.oldLogs().reduce((n, l) => n + l.size, 0);
+    if (this.logBytes > LOG_TOTAL) fail('error', 'the log is full. The owner has to look at it and run: secretclerk log --clear-old');
+    const mine = this.running.get(agent) || 0;
+    if (mine >= MAX_RUNNING || [...this.running.values()].reduce((a, b) => a + b, 0) >= MAX_RUNNING_ALL) fail('busy', 'too many requests at the same time');
+    this.running.set(agent, mine + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const n = this.running.get(agent) - 1;
+      if (n) this.running.set(agent, n); else this.running.delete(agent);
+    };
+  }
+
+  // Blanking shows which text is the secret. An agent could send a long list of guesses to a server that repeats
+  // them and see which one disappears, so a request that contains the secret is not sent and ends the access.
+  stopGuessing(agent, name, s, m) {
+    const red = core.makeRedactor(core.sensitiveValues(s, core.fieldsOf(s), m.op));
+    const plain = (b) => bytes(b).toString('utf8');
+    const sent = m.op === 'http' ? [String(m.url), ...(m.headers || []), plain(m.body)] : m.op === 'run' ? [...m.argv.map(String), plain(m.stdin)] : [];
+    if (!sent.some((x) => red.finds(x))) return;
+    this.commit((d) => { d.agents[agent].secrets[name].suspended = true; });
+    this.forget(([a, n]) => a === agent && n === name);
+    this.audit({ event: 'access suspended', agent, secret: name, why: 'a request contained the secret itself' });
+    this.access(agent, name);
   }
 
   // stream is only given by the proxy: { signal, head(status, headers), event(buffer) }
   async use(agent, m, gone, stream = null) {
     const name = String(m.name || '');
-    let checked; let what = m.op; let detail = '';
+    let checked; let what = m.op; let detail = () => '';
     const check = () => {
       const s = this.access(agent, name);
       if (m.op === 'http') {
         const method = String(m.method || 'GET').toUpperCase();
         what = `${method} ${m.url}`;
-        const body = Buffer.from(m.body || '', 'base64');
+        const body = bytes(m.body);
         const c = core.checkHttp(s, { method, url: String(m.url), headers: m.headers || [] });
         what = `${method} ${c.url.href}`;
-        detail = [...(m.headers || []), body.length ? `body (${body.length} bytes): ${body.toString('utf8')}` : ''].filter(Boolean).join('\n');
+        detail = () => [...(m.headers || []), body.length ? `body (${body.length} bytes): ${body.toString('utf8')}` : ''].filter(Boolean).join('\n');
         if (s.login && !s.headers.length && !this.jars.has(JSON.stringify([agent, name]))) fail('denied', `not logged in yet, run: secretclerk login ${name}`);
         return { s, method, body, ...c };
       }
@@ -267,18 +345,19 @@ class Vault {
       const argv = Array.isArray(m.argv) ? m.argv.map(String) : fail('error', 'no command given');
       what = `run ${JSON.stringify(argv)}`;
       const stdin = Buffer.from(m.stdin || '', 'base64');
-      detail = stdin.length ? `input (${stdin.length} bytes): ${stdin.toString('utf8')}` : '';
+      detail = () => (stdin.length ? `input (${stdin.length} bytes): ${stdin.toString('utf8')}` : '');
       core.checkCommand(s, argv);
       return { s, argv, stdin };
     };
-    const clean = () => { const s = this.secret(name); return (s ? core.makeRedactor(core.sensitiveValues(s, core.fieldsOf(s))).text(what) : what).slice(0, 2000); };
+    const clean = () => { const s = this.secret(name); return (s ? core.makeRedactor(core.sensitiveValues(s, core.fieldsOf(s), m.op)).text(what) : what).slice(0, 1000); };
     try {
       checked = check();
+      this.stopGuessing(agent, name, checked.s, m);
       if (core.needsApproval(checked.s, m.op, checked.method)) {
-        const key = JSON.stringify([agent, name, sha(JSON.stringify([m.op, m.method, m.url, m.headers, m.body, m.argv, m.stdin]))]);
+        const key = JSON.stringify([agent, name, sha(JSON.stringify([m.op, m.method, m.url, m.headers, bytes(m.body).toString('base64'), m.argv, m.stdin]))]);
         if (!this.approved(key, agent, name)) {
           const waitMs = Math.min(Math.max(Number(m.waitMs) || 0, 0), APPROVAL_TTL);
-          await this.waitForOwner({ key, agent, secret: name, what, detail, waitMs, gone });
+          await this.waitForOwner({ key, agent, secret: name, what, detail: detail(), waitMs, gone });
           checked = check(); // rules may have changed while waiting
           if (!this.approved(key, agent, name)) fail('denied', 'the approval was already used');
         }
@@ -295,6 +374,7 @@ class Vault {
     const fields = core.fieldsOf(s);
     const jarKey = JSON.stringify([agent, name]);
     const jar = this.jars.get(jarKey) || new Map();
+    const oldCookies = [...jar.values()]; // the server may replace them, and still repeat the old ones
     let result;
     try {
       if (m.op === 'run') result = await this.runCommand(checked, s, fields);
@@ -302,15 +382,15 @@ class Vault {
       else {
         const headers = { ...checked.headers };
         for (const h of s.headers) { const [k, v] = core.parseHeader(h); headers[k] = core.expand(v, fields); }
-        result = await request({ url: checked.url, method: checked.method, headers, body: checked.body, ca: s.ca, jar: s.login ? jar : null, stream: stream && this.blanked(stream, s, fields, jar) });
+        result = await request({ url: checked.url, method: checked.method, headers, body: checked.body, ca: s.ca, jar: s.login ? jar : null, stream: stream && this.blanked(stream, s, fields, jar, oldCookies) });
       }
     } catch (e) {
-      const red = core.makeRedactor([...core.sensitiveValues(s, fields), ...jar.values()]);
+      const red = core.makeRedactor([...core.sensitiveValues(s, fields, m.op), ...oldCookies, ...jar.values()]);
       const message = red.text(e.message);
       this.audit({ event: 'failed', agent, secret: name, why: message });
       return fail('error', message);
     }
-    const red = core.makeRedactor([...core.sensitiveValues(s, fields), ...jar.values(), ...(this.jars.get(jarKey) || new Map()).values()]);
+    const red = core.makeRedactor([...core.sensitiveValues(s, fields, m.op), ...oldCookies, ...jar.values(), ...(this.jars.get(jarKey) || new Map()).values()]);
     for (const k of ['body', 'stdout', 'stderr']) if (result[k]) result[k] = red.buffer(Buffer.from(result[k], 'base64')).toString('base64');
     if (result.headers) result.headers = result.headers.map((h) => red.text(h));
     this.audit({ event: 'result', agent, secret: name, status: result.status ?? result.code });
@@ -318,12 +398,12 @@ class Vault {
   }
 
   // The same blanking as for whole answers, one event at a time.
-  blanked(stream, s, fields, jar) {
+  blanked(stream, s, fields, jar, oldCookies) {
     let red = null;
     return {
       signal: stream.signal,
       head: (status, headers) => {
-        red = core.makeRedactor([...core.sensitiveValues(s, fields), ...jar.values()]); // after new cookies came in
+        red = core.makeRedactor([...core.sensitiveValues(s, fields, 'http'), ...oldCookies, ...jar.values()]); // after new cookies came in
         stream.head(status, headers.map((h) => red.text(h)));
       },
       event: (b) => stream.event(red.buffer(b)),
@@ -364,7 +444,8 @@ function callRunner(socket, job) {
   });
 }
 
-const SHOWN_HEADERS = /^(content-type|content-length|location|etag|last-modified|link|retry-after|x-ratelimit-.*|x-request-id|request-id|anthropic-ratelimit-.*|retry-after-ms|x-should-retry)$/;
+// Not content-length: it would give away how long a blanked secret is.
+const SHOWN_HEADERS = /^(content-type|location|etag|last-modified|link|retry-after|x-ratelimit-.*|x-request-id|request-id|anthropic-ratelimit-.*|retry-after-ms|x-should-retry)$/;
 const QUIET = 30 * 60e3; // how long a proxied request may go without any data
 // Events in a text/event-stream end with an empty line. Whole events are passed on, so that a secret is never
 // sent in two halves. Holding back only what looks like the start of a secret would show an agent its guess was right.
@@ -426,17 +507,27 @@ function request({ url, method, headers, body, ca, jar, stream }) {
 }
 
 // ---------- socket server: one JSON message per line ----------
+const LINE = 8e6; const UNREAD_ALL = 64e6; const LINE_TIME = 30e3; const DELIVERY_TIME = 60e3; const MAX_QUEUED = 16;
 // role 'agent' is for a socket agents can open: it does not even accept a passphrase.
 function serve(vault, { onLock, role = 'both' }) {
+  let unread = 0; // of all connections together, so that many half-sent messages cannot fill the memory
   const server = net.createServer((sock) => {
-    let buf = ''; let admin = false; let watcher = null; let chain = Promise.resolve();
+    let parts = []; let size = 0; let queued = 0; let lineTimer = null;
+    let admin = false; let watcher = null; let chain = Promise.resolve();
     const gone = new Promise((r) => { sock.once('close', r); });
     const send = (o) => { if (!sock.destroyed) sock.write(`${JSON.stringify(o)}\n`); };
-    sock.setEncoding('utf8');
+    // Wait until the other side has read its answer; cut it off when it never does.
+    const delivered = async () => {
+      if (sock.destroyed || sock.writableLength < 65536) return;
+      const timer = setTimeout(() => sock.destroy(), DELIVERY_TIME);
+      await Promise.race([new Promise((r) => { sock.once('drain', r); }), gone]);
+      clearTimeout(timer);
+    };
+    const clear = () => { unread -= size; size = 0; parts = []; clearTimeout(lineTimer); lineTimer = null; };
     sock.on('error', () => {});
-    sock.on('close', () => { if (watcher) vault.watchers.delete(watcher); });
+    sock.on('close', () => { clear(); if (watcher) vault.watchers.delete(watcher); });
 
-    const handle = async (m) => {
+    const handle = async (m, started) => {
       if (m.op === 'status') return { exists: vault.exists(), unlocked: !!vault.key, waiting: vault.pending.size };
       if (role === 'agent' && !['list', 'http', 'login', 'run'].includes(m.op)) fail('denied', 'agents cannot do this');
       if (m.op === 'lock') { setTimeout(onLock, 50); return {}; }
@@ -444,7 +535,9 @@ function serve(vault, { onLock, role = 'both' }) {
       if (!vault.key) fail('locked', 'the vault is locked. The owner has to run: secretclerk unlock');
       if (['list', 'http', 'login', 'run'].includes(m.op)) {
         const agent = vault.who(m.token);
-        return m.op === 'list' ? vault.list(agent) : vault.use(agent, m, gone);
+        if (m.op === 'list') return vault.list(agent);
+        started(vault.begin(agent));
+        return vault.use(agent, m, gone);
       }
       if (!admin) fail('auth', 'this needs the passphrase');
       if (m.op === 'watch') {
@@ -456,20 +549,35 @@ function serve(vault, { onLock, role = 'both' }) {
       }
       return vault.admin(m);
     };
-    sock.on('data', (d) => {
-      buf += d;
-      if (buf.length > 8e6) { sock.destroy(); return; }
-      for (let i = buf.indexOf('\n'); i >= 0; i = buf.indexOf('\n')) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 1);
-        chain = chain.then(async () => {
-          try { send({ ok: true, result: await handle(JSON.parse(line)) }); } catch (e) {
-            const known = e instanceof core.VaultError;
-            send({ ok: false, code: known ? e.code : 'error', message: known ? e.message : `internal error (${e.code || e.name})` });
-          }
-        });
+    const answer = async (line) => {
+      let end = null;
+      try {
+        const m = JSON.parse(line);
+        send({ ok: true, result: await handle(m, (e) => { end = e; }) });
+      } catch (e) {
+        const known = e instanceof core.VaultError;
+        send({ ok: false, code: known ? e.code : 'error', message: known ? e.message : `internal error (${e.code || e.name})` });
       }
+      await delivered();
+      if (end) end();
+    };
+    sock.on('data', (d) => {
+      let rest = d;
+      for (let i = rest.indexOf(10); i >= 0; i = rest.indexOf(10)) {
+        const line = Buffer.concat([...parts, rest.subarray(0, i)]).toString('utf8');
+        rest = rest.subarray(i + 1); clear();
+        queued++;
+        chain = chain.then(() => answer(line)).finally(() => { queued--; if (queued < MAX_QUEUED && sock.isPaused()) sock.resume(); });
+      }
+      if (rest.length) {
+        parts.push(rest); size += rest.length; unread += rest.length;
+        lineTimer = lineTimer || setTimeout(() => sock.destroy(), LINE_TIME);
+        if (size > LINE || unread > UNREAD_ALL) { sock.destroy(); return; }
+      }
+      if (queued >= MAX_QUEUED) sock.pause();
     });
   });
+  if (role === 'agent') server.maxConnections = 200;
   return server;
 }
 

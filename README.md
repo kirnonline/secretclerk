@@ -85,6 +85,7 @@ The same rules, approvals and log apply as for `secretclerk http`. This works on
 - An agent that runs as you, or as any user with sudo or Docker access.
 - Misuse within the rules. If a key may delete things, the agent can ask to delete things. Use narrow keys and narrow rules.
 - New secrets in an answer. secretclerk hides the secrets it stores. If a server returns a different token, the agent sees it.
+- Guessing a weak password. A request that contains the secret is not sent and ends the agent's access, but an agent can hide guesses in a form secretclerk does not recognise. Use long random secrets.
 - A secret that a server splits over two events of a streamed answer.
 - Parts or unusual encodings of a secret. secretclerk hides the whole value and common encodings of it. A server or command that returns half of the key can leak that half. Never allow shells, interpreters, or `curl` with a wildcard.
 - One agent using another agent's access, when both run as the same user.
@@ -93,6 +94,10 @@ The same rules, approvals and log apply as for `secretclerk http`. This works on
 ## Current limits
 
 A web request with `secretclerk http` may take 60 seconds. Through the local address it may take longer, as long as the server sends something every 30 minutes. A request there may be 10 MB, and an agent can have 8 running at the same time. An answer, or one event of a streamed answer, may be 5 MB.
+
+An agent can make 300 requests a minute, 8 at the same time. After you refuse three requests in a row, its new requests for approval are refused for 10 minutes. If an agent's access was suspended because a request contained the secret, `secretclerk log` shows it, and `secretclerk grant` gives access again.
+
+Log files are kept for 90 days. When they reach 200 MB, agents have to wait until you run `secretclerk log --clear-old`.
 
 ## Tests
 

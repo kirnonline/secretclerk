@@ -7,7 +7,7 @@ const { once } = require('node:events');
 const { AGENT_HEADERS, VaultError } = require('./core');
 
 const BODY_LIMIT = 10 * 1024 * 1024;
-const MAX_RUNNING = 8; // per agent
+const BODIES_ALL = 40e6; // of all requests together, so that large ones cannot fill the memory
 const APPROVAL_WAIT = 5 * 60e3;
 const STATUS = { auth: 401, denied: 403, pending: 503, locked: 503, busy: 429, large: 413, path: 404, error: 502 };
 const failAs = (code, message) => { throw new VaultError(code, message); };
@@ -18,18 +18,19 @@ function tokenOf(headers) {
   return values.find((v) => /^secretclerk_[\w-]{43}$/.test(v || '')) || failAs('auth', 'use the agent\'s secretclerk token as the API key');
 }
 
-async function readBody(req) {
+async function readBody(req, count) {
   const parts = []; let size = 0;
   for await (const d of req) {
     size += d.length;
     if (size > BODY_LIMIT) failAs('large', 'the request is larger than 10 MB');
+    count(d.length);
     parts.push(d);
   }
   return Buffer.concat(parts);
 }
 
 function createProxy(vault) {
-  const running = new Map();
+  let held = 0;
 
   async function handle(req, res) {
     const token = tokenOf(req.headers);
@@ -38,30 +39,32 @@ function createProxy(vault) {
     const m = /^\/([a-z0-9][a-z0-9._-]*)(\/.*)$/.exec(req.url) || failAs('path', 'the address must look like /SECRET-NAME/path');
     const secret = vault.access(agent, m[1]);
     if (secret.origins.length !== 1) failAs('denied', 'the proxy works only for secrets with exactly one origin');
-    if ((running.get(agent) || 0) >= MAX_RUNNING) failAs('busy', 'too many requests at the same time');
-    running.set(agent, (running.get(agent) || 0) + 1);
+    const end = vault.begin(agent);
+    res.once('close', end); // when the answer is delivered or the program hung up
     const stop = new AbortController();
     const gone = new Promise((r) => { res.once('close', () => { stop.abort(new Error('the program hung up')); r(); }); });
-    try {
-      const body = await readBody(req);
-      const injected = secret.headers.map((h) => h.split(':')[0].toLowerCase());
-      // Other headers are dropped, not refused: programs send many of their own.
-      const headers = AGENT_HEADERS.filter((h) => req.headers[h] && !injected.includes(h)).map((h) => `${h}: ${req.headers[h]}`);
-      const head = (status, lines) => {
-        res.writeHead(status, lines.map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 2)])
-          .filter(([k]) => k !== 'content-length' && k !== 'location').flat());
-        res.flushHeaders();
-      };
-      const stream = { signal: stop.signal, head, event: (b) => res.write(b) || once(res, 'drain', { signal: stop.signal }) };
-      const r = await vault.use(agent, { op: 'http', name: m[1], method: req.method, url: secret.origins[0] + m[2], headers, body: body.toString('base64'), waitMs: APPROVAL_WAIT }, gone, stream);
-      if (!r.streamed) head(r.status, r.headers);
-      res.end(r.streamed ? undefined : Buffer.from(r.body, 'base64'));
-    } finally {
-      if (running.get(agent) > 1) running.set(agent, running.get(agent) - 1); else running.delete(agent);
-    }
+    let mine = 0;
+    res.once('close', () => { held -= mine; });
+    const body = await readBody(req, (n) => {
+      if (res.destroyed) return;
+      if (held + n > BODIES_ALL) failAs('busy', 'too many large requests at the same time');
+      mine += n; held += n;
+    });
+    const injected = secret.headers.map((h) => h.split(':')[0].toLowerCase());
+    // Other headers are dropped, not refused: programs send many of their own.
+    const headers = AGENT_HEADERS.filter((h) => req.headers[h] && !injected.includes(h)).map((h) => `${h}: ${req.headers[h]}`);
+    const head = (status, lines) => {
+      res.writeHead(status, lines.map((l) => [l.slice(0, l.indexOf(':')), l.slice(l.indexOf(':') + 2)])
+        .filter(([k]) => k !== 'content-length' && k !== 'location').flat());
+      res.flushHeaders();
+    };
+    const stream = { signal: stop.signal, head, event: (b) => res.write(b) || once(res, 'drain', { signal: stop.signal }) };
+    const r = await vault.use(agent, { op: 'http', name: m[1], method: req.method, url: secret.origins[0] + m[2], headers, body, waitMs: APPROVAL_WAIT }, gone, stream);
+    if (!r.streamed) head(r.status, r.headers);
+    res.end(r.streamed ? undefined : Buffer.from(r.body, 'base64'));
   }
 
-  return http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     res.on('error', () => {});
     handle(req, res).catch((e) => {
       if (res.headersSent || res.destroyed) { res.destroy(); return; } // a cut-off answer must not look complete
@@ -71,6 +74,8 @@ function createProxy(vault) {
       res.end(JSON.stringify({ error: { type: 'secretclerk', code: known ? e.code : 'internal', message: `secretclerk: ${known ? e.message : 'internal error'}` } }));
     });
   });
+  server.maxConnections = 200;
+  return server;
 }
 
 module.exports = { createProxy };

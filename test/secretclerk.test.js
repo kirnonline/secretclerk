@@ -29,6 +29,7 @@ function client(sock) {
     });
   });
 }
+const b64 = (v) => Buffer.from(v).toString('base64');
 const until = async (f) => { for (let i = 0; i < 200; i++) { if (f()) return; await new Promise((r) => { setTimeout(r, 10); }); } assert.fail('timed out'); };
 const text = (b64) => Buffer.from(b64, 'base64').toString();
 
@@ -222,8 +223,9 @@ test('agent socket: agents work, the passphrase is not even tried', async (t) =>
 test('audit log has every use and denial, no values', async (t) => {
   const x = await setup(t);
   await x.put('k', { origins: [x.origin], headers: ['X-Key: {{value}}'] });
-  await x.use('http', 'k', { url: `${x.origin}/?q=${encodeURIComponent(SECRET)}` });
+  await x.use('http', 'k', { url: `${x.origin}/ok` });
   await assert.rejects(x.use('http', 'k', { url: 'https://evil.test/' }), code('denied'));
+  await assert.rejects(x.use('http', 'k', { url: `${x.origin}/?q=${encodeURIComponent(SECRET)}` }), code('denied'));
   const log = JSON.stringify(await x.owner.call('log'));
   assert.match(log, /"used"/); assert.match(log, /evil\.test/); assert.ok(!/live|7654321/.test(log), log);
 });
@@ -365,4 +367,68 @@ test('proxy: rules, blanking, streaming, approval, hang-up', async (t) => {
   assert.equal((await post('/llm/v1/chat')).status, 200);
   const log = fs.readFileSync(path.join(x.dir, 'audit.jsonl'), 'utf8'); assert.ok(!log.includes(SECRET) && !log.includes(x.token));
   x.vault.key = null; assert.equal((await post('/llm/v1/chat')).status, 503);
+});
+
+test('guessing: a request that contains the secret is not sent and ends the access', async (t) => {
+  const x = await setup(t);
+  await x.put('k', { origins: [x.origin], headers: ['X-Key: {{value}}'], methods: ['GET', 'POST'] });
+  const guesses = [...Array.from({ length: 1000 }, (_, i) => `guess-${i}`), SECRET].join('\n');
+  await assert.rejects(x.use('http', 'k', { method: 'POST', url: `${x.origin}/`, body: b64(guesses) }), /suspended/);
+  await assert.rejects(x.use('http', 'k', { url: `${x.origin}/` }), /suspended/);
+  assert.equal(x.seen.length, 0);
+  assert.equal((await x.agent.call('list', { token: x.token }))[0].expired, true);
+  await x.owner.call('grant', { agent: 'bot', name: 'k' });
+  assert.equal((await x.use('http', 'k', { url: `${x.origin}/` })).status, 200);
+  assert.match(JSON.stringify(await x.owner.call('log')), /access suspended/);
+  // a 2FA code is only blanked where it is sent, so a list of all codes shows nothing
+  const s = core.normaliseSecret({ type: 'login', username: 'u', password: 'pass-word-1', totp: 'GEZDGNBVGY3TQOJQ', origins: ['https://a.test'], headers: ['Authorization: Basic {{basic}}'] });
+  const f = core.fieldsOf(s);
+  assert.equal(core.makeRedactor(core.sensitiveValues(s, f, 'http')).text(f.totp), f.totp);
+  assert.equal(core.makeRedactor(core.sensitiveValues(s, f, 'login')).text(f.totp), core.MARK);
+});
+
+test('blanking: accented letters and symbols in escapes, Latin-1', () => {
+  const ascii = (v) => JSON.stringify(v).replace(/[\u0080-\uffff]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+  for (const v of ['geslo-\u010d\u0161\u017e-2026', '!\'&\u017e!\'&?', 'smile\ud83d\ude00word', 'M\u00fcnchen-77']) {
+    const r = core.makeRedactor([v]);
+    const entities = [...v].map((c) => `&#${c.codePointAt(0)};`).join('');
+    for (const text of [v, ascii(v), entities, encodeURIComponent(v)]) assert.equal(r.text(`<${text}>`).replace(/"/g, ''), `<${core.MARK}>`, text);
+  }
+  assert.ok(!core.makeRedactor(['M\u00fcnchen-77']).buffer(Buffer.from('x M\u00fcnchen-77', 'latin1')).toString('latin1').includes('nchen'));
+});
+
+test('commands: crafted arguments are quick, hidden paths are checked', () => {
+  const s = { commands: [['/bin/echo', '*-*-*-*x'], ['/bin/echo', 'to', '*']] };
+  const t0 = Date.now();
+  assert.throws(() => core.checkCommand(s, ['/bin/echo', `a${'-'.repeat(90000)}`]), code('denied'));
+  assert.throws(() => core.checkCommand(s, ['/bin/echo', 'to', Array.from({ length: 1400 }, (_, i) => `-${i}${'a'.repeat(60)}/x`).join(',').slice(1)]), code('denied'));
+  assert.ok(Date.now() - t0 < 2000);
+  for (const a of ['/tmp/x', 'c=/tmp/x', '@/tmp/x', 'a:/tmp/not-there-yet', 'c=tmp/x']) assert.throws(() => core.checkCommand(s, ['/bin/echo', 'to', a]), code('denied'), a);
+  for (const a of ['repos/a/b', '/etc/hostname', 'https://api.test/x', '{"a": "b/c"}']) core.checkCommand(s, ['/bin/echo', 'to', a]);
+  core.checkCommand(s, ['/bin/echo', 'a-b-c-dx']);
+});
+
+test('limits: refusals, long requests, too many at once, too many per minute, log files stay', async (t) => {
+  const x = await setup(t);
+  await x.put('k', { origins: [x.origin], headers: ['X-Key: {{value}}'] }); await x.put('ask', { origins: [x.origin], headers: ['X-Key: {{value}}'], approve: 'always' });
+  await x.owner.call('watch');
+  await assert.rejects(x.use('http', 'ask', { url: `${x.origin}/${'a'.repeat(3000)}`, waitMs: 1000 }), /too long to show/);
+  for (let i = 0; i < 3; i++) {
+    const p = assert.rejects(x.use('http', 'ask', { url: `${x.origin}/${i}`, waitMs: 5000 }), code('denied'));
+    await until(() => x.owner.events.length === i + 1); await x.owner.call('decide', { id: x.owner.events[i].id, allow: false }); await p;
+  }
+  await assert.rejects(x.use('http', 'ask', { url: `${x.origin}/4`, waitMs: 1000 }), /3 requests in a row/); assert.equal(x.owner.events.length, 3);
+  const ends = Array.from({ length: 8 }, () => x.vault.begin('bot'));
+  await assert.rejects(x.use('http', 'k', { url: `${x.origin}/` }), code('busy')); ends.forEach((e) => { e(); e(); });
+  assert.equal(x.vault.running.size, 0);
+  const res = await x.use('http', 'k', { url: `${x.origin}/` }); assert.ok(!res.headers.some((h) => h.startsWith('content-length')));
+  // a full log file is put aside, not overwritten
+  const file = path.join(x.dir, 'audit.jsonl');
+  for (let i = 0; i < 3; i++) { fs.appendFileSync(file, `${JSON.stringify({ time: '2026-01-01T00:00:00Z', event: `old${i}`, pad: 'x'.repeat(5.1e6) })}\n`); x.vault.audit({ event: 'next' }); }
+  assert.equal(x.vault.oldLogs().length, 3);
+  x.vault.logBytes = 201e6; await assert.rejects(x.use('http', 'k', { url: `${x.origin}/` }), /log is full/);
+  assert.ok((await x.owner.call('log', { clear: true })).length); assert.equal(x.vault.oldLogs().length, 0);
+  assert.equal((await x.use('http', 'k', { url: `${x.origin}/` })).status, 200);
+  for (let i = 0; i < 300; i++) { try { x.vault.begin('bot')(); } catch { /* the limit */ } }
+  await assert.rejects(x.use('http', 'k', { url: `${x.origin}/` }), /300 requests in a minute/);
 });

@@ -34,7 +34,7 @@ For the owner (asks for the passphrase)
   secretclerk agent add NAME | agent rm NAME
   secretclerk grant AGENT NAME [--for 7d] [--uses 20]
   secretclerk revoke AGENT NAME
-  secretclerk overview | log [-n 30]
+  secretclerk overview | log [-n 30] [--clear-old]
 
 Options for add and edit (repeat a flag for more than one; edit replaces the whole list)
   --type key|login     login has username, password and optional 2FA secret
@@ -189,7 +189,7 @@ function saveToken(name, t) {
   return `Token saved in ${file}. Agents use it with SECRETCLERK_AGENT=${name}${fs.readlinkSync(def) === `${name}.token` ? ' (this is the default agent)' : ''}.`;
 }
 const when = (ms) => new Date(ms).toISOString().slice(0, 16).replace('T', ' ');
-const limits = (g) => [g.expires && `until ${when(g.expires)} UTC`, g.uses != null && `${g.uses} uses left`].filter(Boolean).join(', ') || 'no limit';
+const limits = (g) => [g.suspended && 'SUSPENDED: a request contained the secret itself', g.expires && `until ${when(g.expires)} UTC`, g.uses != null && `${g.uses} uses left`].filter(Boolean).join(', ') || 'no limit';
 const readStdin = () => { const b = []; const buf = Buffer.alloc(65536); for (;;) { const n = fs.readSync(0, buf); if (!n) return Buffer.concat(b); b.push(Buffer.from(buf.subarray(0, n))); } };
 const write = (stream, b64) => new Promise((r) => { stream.write(Buffer.from(b64, 'base64'), r); });
 
@@ -202,6 +202,8 @@ function showSecret(s, extra = '') {
   out.push(`  asks the owner: ${s.approve}${extra}`);
   return printableLines(out);
 }
+// Long gaps could push text to where it looks like another line of this program.
+const shown = (s) => printable(s).replace(/ {20,}/g, (g) => `[${g.length} spaces]`);
 const printableLines = (a) => a.map(printable).join('\n');
 
 const SECRET_OPTIONS = {
@@ -239,9 +241,9 @@ async function watch(c) {
     while (!queue.length) await new Promise((r) => { wake = r; });
     process.stdin.off('data', stop);
     const r = queue.shift();
-    const lines = r.detail.split('\n').map(printable);
+    const lines = r.detail.split('\n').map(shown);
     const text = lines.join('\n    ');
-    process.stderr.write(`\n[${new Date().toTimeString().slice(0, 5)}] ${printable(r.agent)} wants to use ${printable(r.secret)}\n  ${printable(r.what)}\n`);
+    process.stderr.write(`\n[${new Date().toTimeString().slice(0, 5)}] ${printable(r.agent)} wants to use ${printable(r.secret)}\n  ${shown(r.what)}\n`);
     if (r.detail) process.stderr.write(`    ${text.slice(0, 3000)}\n`);
     if (text.length > 3000) process.stderr.write(`  WARNING: ${text.length - 3000} more characters are not shown.\n`);
     const a = (await tty.ask('  y = once, 15m / 1h = anything it may do with this secret for that long, Enter = no: ', { fresh: true })).trim().toLowerCase();
@@ -401,8 +403,8 @@ async function main() {
       return 0;
     }
     case 'log': {
-      const { values: v } = args({ n: { type: 'string', short: 'n' } });
-      for (const { time, event, agent, secret, ...more } of await (await owner()).call('log', { count: v.n })) {
+      const { values: v } = args({ n: { type: 'string', short: 'n' }, 'clear-old': { type: 'boolean' } });
+      for (const { time, event, agent, secret, ...more } of await (await owner()).call('log', { count: v.n, clear: !!v['clear-old'] })) {
         print(printable([time.slice(0, 19).replace('T', ' '), event, agent, secret, ...Object.entries(more).filter(([, x]) => x != null).map(([k, x]) => `${k}=${x}`)].filter(Boolean).join('  ')));
       }
       return 0;
