@@ -15,13 +15,9 @@ Normally you give an agent a key by putting it in a file or an environment varia
 
 The keys are in an encrypted file. A separate system user runs secretclerk, so your agents cannot open that file or read secretclerk's memory.
 
-## Status
-
-This is an early version, written with an AI assistant. Nobody independent has reviewed its security. It runs on Linux with systemd and Node.js 20 or newer, and has no other packages.
-
-Similar projects exist, for example [keypaste](https://github.com/notinferred/keypaste), [rowel](https://github.com/fwdai/rowel) and Bitwarden's [agent-access](https://github.com/bitwarden/agent-access).
-
 ## Install
+
+secretclerk runs on Linux with systemd and Node.js 20 or newer. It needs no other packages.
 
 Read `install.sh` first. It runs as root.
 
