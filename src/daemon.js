@@ -10,6 +10,7 @@ const net = require('node:net');
 const path = require('node:path');
 const core = require('./core');
 const { execute } = require('./runner');
+const { createProxy } = require('./proxy');
 
 const { fail } = core;
 const LIMIT = 5 * 1024 * 1024;
@@ -21,6 +22,7 @@ class Vault {
     this.file = path.join(dir, 'vault.json');
     this.logFile = path.join(dir, 'audit.jsonl');
     this.runnerSocket = runnerSocket;
+    this.proxyUrl = null; // set when the local proxy is running
     this.key = null; this.kdf = null; this.data = null;
     this.pending = new Map(); // id -> request waiting for the owner
     this.once = new Map(); // exact request -> valid until
@@ -235,12 +237,14 @@ class Vault {
 
   list(agent) {
     return Object.entries(this.agent(agent).secrets).filter(([n]) => this.secret(n)).map(([n, g]) => ({
-      ...core.publicView(n, this.secret(n)), expires: g.expires, usesLeft: g.uses,
+      ...core.publicView(n, this.secret(n)),
+      baseUrl: this.proxyUrl && this.secret(n).origins.length === 1 ? `${this.proxyUrl}/${n}` : undefined, expires: g.expires, usesLeft: g.uses,
       expired: !!((g.expires && g.expires <= Date.now()) || (g.uses !== null && g.uses <= 0)),
     }));
   }
 
-  async use(agent, m, gone) {
+  // stream is only given by the proxy: { signal, head(status, headers), event(buffer) }
+  async use(agent, m, gone, stream = null) {
     const name = String(m.name || '');
     let checked; let what = m.op; let detail = '';
     const check = () => {
@@ -298,7 +302,7 @@ class Vault {
       else {
         const headers = { ...checked.headers };
         for (const h of s.headers) { const [k, v] = core.parseHeader(h); headers[k] = core.expand(v, fields); }
-        result = await request({ url: checked.url, method: checked.method, headers, body: checked.body, ca: s.ca, jar: s.login ? jar : null });
+        result = await request({ url: checked.url, method: checked.method, headers, body: checked.body, ca: s.ca, jar: s.login ? jar : null, stream: stream && this.blanked(stream, s, fields, jar) });
       }
     } catch (e) {
       const red = core.makeRedactor([...core.sensitiveValues(s, fields), ...jar.values()]);
@@ -311,6 +315,19 @@ class Vault {
     if (result.headers) result.headers = result.headers.map((h) => red.text(h));
     this.audit({ event: 'result', agent, secret: name, status: result.status ?? result.code });
     return result;
+  }
+
+  // The same blanking as for whole answers, one event at a time.
+  blanked(stream, s, fields, jar) {
+    let red = null;
+    return {
+      signal: stream.signal,
+      head: (status, headers) => {
+        red = core.makeRedactor([...core.sensitiveValues(s, fields), ...jar.values()]); // after new cookies came in
+        stream.head(status, headers.map((h) => red.text(h)));
+      },
+      event: (b) => stream.event(red.buffer(b)),
+    };
   }
 
   async runCommand({ argv, stdin }, s, fields) {
@@ -347,14 +364,34 @@ function callRunner(socket, job) {
   });
 }
 
-const SHOWN_HEADERS = /^(content-type|content-length|location|etag|last-modified|link|retry-after|x-ratelimit-.*|x-request-id)$/;
-function request({ url, method, headers, body, ca, jar }) {
+const SHOWN_HEADERS = /^(content-type|content-length|location|etag|last-modified|link|retry-after|x-ratelimit-.*|x-request-id|request-id|anthropic-ratelimit-.*|retry-after-ms|x-should-retry)$/;
+const QUIET = 30 * 60e3; // how long a proxied request may go without any data
+// Events in a text/event-stream end with an empty line. Whole events are passed on, so that a secret is never
+// sent in two halves. Holding back only what looks like the start of a secret would show an agent its guess was right.
+async function passEvents(res, stream) {
+  const end = /\r\n\r\n|\n\n|\r\r/g; // not shared: it remembers its position between the awaits
+  let buf = '';
+  for await (const d of res) {
+    end.lastIndex = Math.max(0, buf.length - 3);
+    buf += d.toString('latin1');
+    let at = 0;
+    while (end.exec(buf)) {
+      await stream.event(Buffer.from(buf.slice(at, end.lastIndex), 'latin1'));
+      at = end.lastIndex;
+    }
+    buf = buf.slice(at);
+    if (buf.length > LIMIT) throw new Error('one event was larger than 5 MB');
+  }
+  if (buf) await stream.event(Buffer.from(buf, 'latin1'));
+}
+
+function request({ url, method, headers, body, ca, jar, stream }) {
   return new Promise((resolve, reject) => {
     const h = { 'user-agent': 'secretclerk', accept: '*/*', ...headers, 'accept-encoding': 'identity' };
     if (jar && jar.size) h.cookie = [...jar].map(([k, v]) => `${k}=${v}`).join('; ');
     if (body && body.length) h['content-length'] = body.length;
     const req = (url.protocol === 'https:' ? https : http).request(url, {
-      method, headers: h, agent: false, ca: ca || undefined, signal: AbortSignal.timeout(60e3),
+      method, headers: h, agent: false, ca: ca || undefined, signal: stream ? stream.signal : AbortSignal.timeout(60e3),
     }, (res) => {
       const chunks = []; let size = 0;
       const enc = res.headers['content-encoding'];
@@ -366,13 +403,23 @@ function request({ url, method, headers, body, ca, jar }) {
           if (!v || /;\s*max-age=(0|-\d+)\s*(;|$)/i.test(c)) jar.delete(k); else jar.set(k, v.trim());
         }
       }
+      const shown = Object.entries(res.headers).filter(([k]) => SHOWN_HEADERS.test(k)).map(([k, v]) => `${k}: ${v}`);
+      if (stream && /^text\/event-stream\b/i.test(res.headers['content-type'] || '')) {
+        (async () => {
+          stream.head(res.statusCode, shown);
+          await passEvents(res, stream);
+          resolve({ status: res.statusCode, headers: [], streamed: true });
+        })().catch((e) => { req.destroy(); reject(e); });
+        return;
+      }
       res.on('data', (d) => { size += d.length; if (size > LIMIT) req.destroy(new Error('the answer was larger than 5 MB')); else chunks.push(d); });
       res.on('error', reject);
       res.on('end', () => resolve({
         status: res.statusCode, body: Buffer.concat(chunks).toString('base64'),
-        headers: Object.entries(res.headers).filter(([k]) => SHOWN_HEADERS.test(k)).map(([k, v]) => `${k}: ${v}`),
+        headers: shown,
       }));
     });
+    if (stream) req.setTimeout(QUIET, () => req.destroy(new Error('the server sent nothing for 30 minutes')));
     req.on('error', reject);
     req.end(body && body.length ? body : undefined);
   });
@@ -433,6 +480,9 @@ if (require.main === module) {
   process.umask(0o077);
   const vault = new Vault({ dir: process.env.STATE_DIRECTORY, runnerSocket: process.env.SECRETCLERK_RUNNER });
   const names = (process.env.LISTEN_FDNAMES || '').split(':');
-  if (names.length !== 2 || !names.includes('owner') || !names.includes('agent')) throw new Error('expected the owner and agent sockets from systemd');
-  names.forEach((role, i) => serve(vault, { role, onLock: () => process.exit(0) }).listen({ fd: 3 + i }));
+  if (!names.includes('owner') || !names.includes('agent')) throw new Error('expected the owner and agent sockets from systemd');
+  names.forEach((role, i) => {
+    if (role !== 'proxy') { serve(vault, { role, onLock: () => process.exit(0) }).listen({ fd: 3 + i }); return; }
+    const proxy = createProxy(vault).listen({ fd: 3 + i }, () => { vault.proxyUrl = `http://127.0.0.1:${proxy.address().port}`; });
+  });
 }

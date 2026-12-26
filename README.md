@@ -63,6 +63,19 @@ Without `--approve never`, each use waits until you answer in `secretclerk watch
 
 This gives the program secretclerk's tools through MCP, the protocol AI programs use for tools. It has no access until you run `secretclerk grant`. Copilot is untested. `skill/secretclerk` has instructions for an agent that uses the command line.
 
+## Programs that want an API key
+
+Some programs, such as SDKs and coding agents, ask for a base URL and an API key. Give them secretclerk's local address and the agent's secretclerk token:
+
+    base URL:  http://127.0.0.1:8377/SECRET-NAME      then the path the API normally uses, such as /v1
+    API key:   the content of ~/.config/secretclerk/AGENT.token
+
+secretclerk replaces the token with the real key and sends the request on. Answers that arrive in pieces (`text/event-stream`), as from language models, are passed on event by event. `secretclerk list` shows the address for each secret that has one.
+
+A language model API needs POST, so store its key with `--method POST`. Give it `--approve never`, or every message waits for your yes.
+
+The same rules, approvals and log apply as for `secretclerk http`. This works only for secrets with exactly one origin, and only when secretclerk is installed as a service. Of the headers a program sends, only a few common ones are passed on.
+
 ## Other ways to use a secret
 
 `secretclerk run` starts a command with the secret in its environment. It accepts only commands you listed, and only programs that root owns.
@@ -76,13 +89,14 @@ This gives the program secretclerk's tools through MCP, the protocol AI programs
 - An agent that runs as you, or as any user with sudo or Docker access.
 - Misuse within the rules. If a key may delete things, the agent can ask to delete things. Use narrow keys and narrow rules.
 - New secrets in an answer. secretclerk hides the secrets it stores. If a server returns a different token, the agent sees it.
+- A secret that a server splits over two events of a streamed answer.
 - Parts or unusual encodings of a secret. secretclerk hides the whole value and common encodings of it. A server or command that returns half of the key can leak that half. Never allow shells, interpreters, or `curl` with a wildcard.
 - One agent using another agent's access, when both run as the same user.
 - A flaw in Linux that gives root.
 
 ## Current limits
 
-A web request may take 60 seconds and return 5 MB. Answers are not streamed, so secretclerk does not suit traffic to language models yet.
+A web request with `secretclerk http` may take 60 seconds. Through the local address it may take longer, as long as the server sends something every 30 minutes. A request there may be 10 MB, and an agent can have 8 running at the same time. An answer, or one event of a streamed answer, may be 5 MB.
 
 ## Tests
 
@@ -90,7 +104,7 @@ A web request may take 60 seconds and return 5 MB. Answers are not streamed, so 
 
 ## Uninstall
 
-    sudo systemctl disable --now secretclerk.socket secretclerk-owner.socket secretclerk-run.socket secretclerk.service
+    sudo systemctl disable --now secretclerk.socket secretclerk-owner.socket secretclerk-proxy.socket secretclerk-run.socket secretclerk.service
     sudo rm /etc/systemd/system/secretclerk* /usr/local/bin/secretclerk /etc/sysctl.d/60-secretclerk.conf
     sudo rm -f /etc/sudoers.d/agent-user
     sudo rm -r /usr/local/lib/secretclerk

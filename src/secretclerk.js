@@ -196,6 +196,7 @@ const write = (stream, b64) => new Promise((r) => { stream.write(Buffer.from(b64
 function showSecret(s, extra = '') {
   const out = [`${s.name}  (${s.type}${s.totp ? ', 2FA' : ''})${s.desc ? `  ${s.desc}` : ''}`];
   if (s.origins.length) out.push(`  http: ${s.methods.join(' ')} ${s.origins.join(' ')}${s.paths.length ? `  only under ${s.paths.join(' ')}` : ''}`);
+  if (s.baseUrl) out.push(`  for programs: base URL ${s.baseUrl}, API key = the agent's secretclerk token`);
   if (s.login) out.push('  log in first: secretclerk login');
   for (const c of s.commands) out.push(`  run: ${c.join(' ')}`);
   out.push(`  asks the owner: ${s.approve}${extra}`);

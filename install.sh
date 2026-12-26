@@ -23,7 +23,7 @@ for u in secretclerk secretclerk-run; do
 done
 getent group secretclerk-agents >/dev/null || groupadd --system secretclerk-agents   # who may use the agent socket
 install -d -m 755 -o root -g root "$L"
-for f in core.js daemon.js runner.js mcp.js; do install -m 644 -o root -g root "src/$f" "$L/$f"; done
+for f in core.js daemon.js runner.js mcp.js proxy.js; do install -m 644 -o root -g root "src/$f" "$L/$f"; done
 install -m 755 -o root -g root src/secretclerk.js "$L/secretclerk.js"
 ln -sfn "$L/secretclerk.js" /usr/local/bin/secretclerk
 for f in systemd/*; do
@@ -52,5 +52,5 @@ fi
 
 systemctl daemon-reload
 systemctl stop secretclerk.service
-systemctl enable --now secretclerk-run.socket secretclerk-owner.socket secretclerk.socket
+systemctl enable --now secretclerk-run.socket secretclerk-owner.socket secretclerk.socket secretclerk-proxy.socket
 echo "Installed. Next, as $OWNER: secretclerk unlock"

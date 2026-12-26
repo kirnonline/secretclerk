@@ -10,6 +10,7 @@ const path = require('node:path');
 const { once } = require('node:events');
 const core = require('../src/core');
 const { Vault, serve } = require('../src/daemon');
+const { createProxy } = require('../src/proxy');
 
 const PASS = 'correct horse battery';
 const SECRET = 'sk-live/Ab+9 "x"&7654321';
@@ -290,4 +291,78 @@ test('MCP: new and old protocol, tools, errors, cancelling', async (t) => {
   await rpc('ping', {}); assert.ok(!got.has(c)); assert.equal(x.seen.length, n);
   assert.equal((await tool('secretclerk_http', { name: 'ask', url: `${x.origin}/late` })).isError, false);
   p.stdin.end(); const [codeOut] = await once(p, 'exit'); assert.equal(codeOut, 0);
+});
+
+test('proxy: rules, blanking, streaming, approval, hang-up', async (t) => {
+  const x = await setup(t);
+  let closed = 0; const go = []; const seen = [];
+  const api = http.createServer((q, r) => {
+    let body = ''; q.on('data', (d) => { body += d; }); q.on('end', () => {
+      seen.push({ url: q.url, headers: q.headers, body });
+      r.on('close', () => { if (!r.writableFinished) closed++; });
+      if (!q.url.startsWith('/v1/stream')) { r.writeHead(q.url === '/v1/bad' ? 429 : 200, { 'content-type': 'application/json', 'retry-after': '7', 'set-cookie': 'a=b' }); r.end(JSON.stringify({ got: q.headers.authorization })); return; }
+      r.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+      r.write('data: één\r\n\r\ndata: first\n\nda');
+      go.push(() => { r.write(`ta: ${SECRET.slice(0, 9)}`); setTimeout(() => { r.write(`${SECRET.slice(9)}\n\n`); if (q.url !== '/v1/stream-cut') r.end('data: [DONE]'); else r.destroy(); }, 30); });
+    });
+  }).listen(0, '127.0.0.1');
+  await once(api, 'listening');
+  const proxy = createProxy(x.vault).listen(0, '127.0.0.1'); await once(proxy, 'listening');
+  const base = `http://127.0.0.1:${proxy.address().port}`; x.vault.proxyUrl = base;
+  t.after(() => { for (const s of [api, proxy]) { s.close(); s.closeAllConnections(); } });
+  const llm = { origins: [`http://127.0.0.1:${api.address().port}`], headers: ['Authorization: Bearer {{value}}'], methods: ['GET', 'POST'], paths: ['/v1'] };
+  await x.put('llm', llm); await x.put('ask', { ...llm, approve: 'always' });
+  await x.put('two', { ...llm, origins: [...llm.origins, 'https://b.test'] });
+  const auth = { authorization: `Bearer ${x.token}` };
+  const post = (p, o = {}) => fetch(base + p, { method: 'POST', body: '{"q":1}', ...o, headers: { ...auth, 'content-type': 'application/json', ...o.headers } });
+
+  assert.equal((await x.agent.call('list', { token: x.token })).find((s) => s.name === 'llm').baseUrl, `${base}/llm`);
+  // the key is swapped, the token and unknown headers stay here
+  let r = await post('/llm/v1/chat?x=1', { headers: { 'x-http-method-override': 'DELETE', cookie: 'c=1', 'anthropic-version': '2023-06-01' } });
+  assert.equal(r.status, 200); assert.deepEqual(await r.json(), { got: `Bearer ${core.MARK}` }); assert.equal(r.headers.get('set-cookie'), null);
+  assert.equal(seen[0].url, '/v1/chat?x=1'); assert.equal(seen[0].body, '{"q":1}'); assert.equal(seen[0].headers.authorization, `Bearer ${SECRET}`);
+  assert.equal(seen[0].headers['anthropic-version'], '2023-06-01'); assert.ok(!JSON.stringify(seen[0]).includes(x.token));
+  for (const h of ['x-http-method-override', 'cookie']) assert.equal(seen[0].headers[h], undefined);
+  assert.equal((await fetch(`${base}/llm/v1/chat`, { headers: { 'x-api-key': x.token } })).status, 200);
+  r = await post('/llm/v1/bad'); assert.equal(r.status, 429); assert.equal(r.headers.get('retry-after'), '7'); await r.text();
+  // refused before anything is sent
+  const n = seen.length;
+  for (const [p, o, want] of [['/llm/v1/x', { headers: { authorization: 'Bearer no' } }, 401], ['/llm/v1/x', { headers: { authorization: `Bearer ${x.token.slice(0, -1)}${x.token.endsWith('A') ? 'B' : 'A'}` } }, 401],
+    ['/llm/admin', {}, 403], ['/llm/v1/x', { method: 'DELETE' }, 403], ['/nope/v1/x', {}, 403], ['/two/v1/x', {}, 403], ['/llm', {}, 404], ['/llm/v1/x', { body: 'x'.repeat(11e6) }, 413]]) {
+    const got = await post(p, o).then((q) => q.status, () => 413); // a client may notice the closed connection first
+    assert.equal(got, want, p);
+  }
+  assert.equal(seen.length, n);
+
+  // events arrive while the answer is still running, and a secret cut in two by the network is blanked
+  r = await post('/llm/v1/stream'); const rd = r.body.getReader(); let out = '';
+  const more = async () => { const d = await rd.read(); if (!d.done) out += Buffer.from(d.value).toString(); return !d.done; };
+  while (!out.includes('first')) await more();
+  assert.equal(out, 'data: één\r\n\r\ndata: first\n\n');
+  go.shift()(); while (await more());
+  assert.equal(out, `data: één\r\n\r\ndata: first\n\ndata: ${core.MARK}\n\ndata: [DONE]`);
+  // an answer that breaks off does not look complete
+  r = await post('/llm/v1/stream-cut'); go.shift()(); await assert.rejects(r.text());
+  // hanging up stops the request to the server
+  await until(() => closed === 1); const stop = new AbortController();
+  r = await post('/llm/v1/stream', { signal: stop.signal }); stop.abort(); await until(() => closed === 2);
+
+  // approval: the request waits; hanging up before the yes means nothing is sent
+  await x.owner.call('watch'); const sent = seen.length;
+  const quit = new AbortController(); const lost = post('/ask/v1/late', { signal: quit.signal }).catch(() => 'gone');
+  await until(() => x.owner.events.length === 1); quit.abort(); await lost; await new Promise((q) => { setTimeout(q, 50); });
+  await x.owner.call('decide', { id: x.owner.events[0].id, allow: true }); assert.equal(seen.length, sent);
+  const ok = post('/ask/v1/ok'); await until(() => x.owner.events.length === 2);
+  await x.owner.call('decide', { id: x.owner.events[1].id, allow: true }); assert.equal((await ok).status, 200);
+  const no = post('/ask/v1/no'); await until(() => x.owner.events.length === 3);
+  await x.owner.call('decide', { id: x.owner.events[2].id, allow: false }); assert.equal((await no).status, 403);
+
+  // at most 8 at a time, and the places come free again
+  const many = await Promise.all(Array.from({ length: 8 }, () => post('/llm/v1/stream')));
+  assert.equal((await post('/llm/v1/chat')).status, 429);
+  await until(() => go.length >= 8); go.splice(0).forEach((f) => { try { f(); } catch { /* that client hung up */ } });
+  await Promise.all(many.map((q) => q.text())); await until(() => true);
+  assert.equal((await post('/llm/v1/chat')).status, 200);
+  const log = fs.readFileSync(path.join(x.dir, 'audit.jsonl'), 'utf8'); assert.ok(!log.includes(SECRET) && !log.includes(x.token));
+  x.vault.key = null; assert.equal((await post('/llm/v1/chat')).status, 503);
 });

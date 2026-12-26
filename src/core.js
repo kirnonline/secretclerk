@@ -155,7 +155,7 @@ const sensitiveValues = (s, fields) => [s.value, s.password, s.totp && s.totp.se
 const NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/;
 const METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE'];
 const RESERVED_HEADERS = ['host', 'cookie', 'content-length', 'transfer-encoding', 'connection', 'accept-encoding', 'range', 'expect', 'te', 'upgrade'];
-const AGENT_HEADERS = ['accept', 'content-type', 'if-match', 'if-none-match'];
+const AGENT_HEADERS = ['accept', 'content-type', 'if-match', 'if-none-match', 'idempotency-key', 'anthropic-version', 'anthropic-beta', 'openai-beta'];
 
 const strings = (v, what) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? v : fail('error', `${what} must be a list of text values`));
 
@@ -296,5 +296,5 @@ const printable = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u
 
 module.exports = {
   VaultError, fail, deriveKey, newKdf, seal, unseal, parseTotp, totp, fieldsOf, expand, makeRedactor, sensitiveValues,
-  NAME, parseHeader, normaliseSecret, publicView, checkHttp, checkCommand, needsApproval, printable, MARK,
+  NAME, AGENT_HEADERS, parseHeader, normaliseSecret, publicView, checkHttp, checkCommand, needsApproval, printable, MARK,
 };
