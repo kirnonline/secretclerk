@@ -1,0 +1,5 @@
+node_modules/
+*.env
+*.token
+vault.json
+audit.jsonl
