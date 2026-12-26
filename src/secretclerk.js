@@ -174,7 +174,10 @@ async function addAgent(c, name) {
   const { token: t } = await c.call(known ? 'agent-token' : 'agent-add', { name });
   const user = agentUser();
   if (user) {
-    const r = runAs(user, [selfPath(), 'save-token', name], { input: t, stdio: ['pipe', 'inherit', 'inherit'] });
+    // Directly, without that user's shell settings: an agent can change those.
+    if (tty.started) process.stdin.setRawMode(false);
+    const r = require('node:child_process').spawnSync('sudo', ['-n', '-H', '-u', user, '--', selfPath(), 'save-token', name], { input: t, stdio: ['pipe', 'ignore', 'pipe'] });
+    if (r.stderr && r.stderr.length) process.stderr.write(`${printable(r.stderr.toString())}\n`);
     if (r.status !== 0) die(1, `could not save the token for user ${user}`);
     return `Token saved for user ${user}.`;
   }
@@ -241,11 +244,14 @@ async function watch(c) {
     while (!queue.length) await new Promise((r) => { wake = r; });
     process.stdin.off('data', stop);
     const r = queue.shift();
+    // In the address or command, letters from other alphabets that look like ours are spelled out too.
     const lines = r.detail.split('\n').map(shown);
     const text = lines.join('\n    ');
-    process.stderr.write(`\n[${new Date().toTimeString().slice(0, 5)}] ${printable(r.agent)} wants to use ${printable(r.secret)}\n  ${shown(r.what)}\n`);
+    process.stderr.write(`\n[${new Date().toTimeString().slice(0, 5)}] ${printable(r.agent)} wants to use ${printable(r.secret)}\n  ${shown(r.what).replace(/[^ -~]/gu, (c) => `\\u{${c.codePointAt(0).toString(16)}}`)}\n`);
     if (r.detail) process.stderr.write(`    ${text.slice(0, 3000)}\n`);
     if (text.length > 3000) process.stderr.write(`  WARNING: ${text.length - 3000} more characters are not shown.\n`);
+    // A second request may show up just as you answer the first: ignore keys for a moment.
+    await new Promise((done) => { setTimeout(done, 700); });
     const a = (await tty.ask('  y = once, 15m / 1h = anything it may do with this secret for that long, Enter = no: ', { fresh: true })).trim().toLowerCase();
     const allow = a === 'y' || a === 'yes' || /^\d+[mh]$/.test(a);
     try {
@@ -367,6 +373,7 @@ async function main() {
         return 0;
       }
       const cmdline = PROGRAMS[program](self);
+      process.stderr.write(`Starting ${program}. It never needs your passphrase; do not type it there.\n`);
       const r = runAs(agentUser(), cmdline);
       if (r.error || r.status === 127) die(1, `${program} is not installed here. Once it is, run: ${cmdline.join(' ')}`);
       if (r.status === 0) print(`${program} can now use secretclerk. Give it a secret with: secretclerk grant ${agent} NAME`);

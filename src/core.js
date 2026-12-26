@@ -143,9 +143,12 @@ function base32(buf) {
 }
 function disguises(value) {
   const once = variants(value);
+  const list = (codes) => (codes.length >= 6 ? codes.join('') : ''); // 109,97,100,101: separators do not count
   return [...once, [...value].reverse().join(''), base32(Buffer.from(value)),
+    list([...Buffer.from(value)]), list([...value].map((c) => c.codePointAt(0))),
+    value.replace(/[a-z]/gi, (c) => String.fromCharCode(c.charCodeAt(0) + (c.toLowerCase() < 'n' ? 13 : -13))),
     ...variants(Buffer.from(value, 'utf16le').toString('latin1')).filter((v) => /^[\w+/-]+$/.test(v)),
-    ...once.filter((v) => /^[\w+/-]+$/.test(v)).flatMap(variants)];
+    ...once.flatMap(variants)];
 }
 // Only whole values are blanked, never parts. Blanking parts would let an agent guess a secret
 // one character at a time by watching which guesses disappear.
@@ -158,11 +161,14 @@ function makeRedactor(values) {
   const needles = long([...used.flatMap(variants).map(bytes), ...latin]).sort((a, b) => b.length - a.length);
   const simple = long([...used.flatMap(disguises).map(bytes), ...latin].map((v) => simplify(v).text));
   // Values with few letters and digits are compared with everything kept, after reading the escapes.
-  const symbols = used.map(bytes).filter((v) => simplify(v).text.length < 6);
+  const symbols = long(used.filter((v) => simplify(bytes(v)).text.length < 6).flatMap(disguises).map((v) => simplify(bytes(v), true).text));
   const pass = (s, wanted, keepAll) => {
     if (!wanted.length) return s;
     const n = simplify(s, keepAll); const hits = [];
-    for (const v of wanted) for (let i = n.text.indexOf(v); i >= 0; i = n.text.indexOf(v, i + 1)) hits.push([n.from[i], n.to[i + v.length - 1]]);
+    for (const v of wanted) for (let i = n.text.indexOf(v); i >= 0; i = n.text.indexOf(v, i + 1)) {
+      const a = n.from[i]; const b = n.to[i + v.length - 1]; const last = hits[hits.length - 1];
+      if (last && a >= last[0] && a < last[1]) last[1] = Math.max(last[1], b); else hits.push([a, b]);
+    }
     if (!hits.length) return s;
     hits.sort((a, b) => a[0] - b[0]);
     const out = []; let at = 0;
@@ -273,7 +279,7 @@ function checkHttp(s, { method, url, headers }) {
   if (!s.methods.includes(method)) fail('denied', `method ${method} is not allowed for this secret`);
   if (s.paths.length) {
     // Servers disagree on what these mean, so a path rule could be bypassed with them.
-    if (/%2f|%5c|%2e|%00|%25|\/\/|;/i.test(u.pathname)) fail('denied', 'unusual characters in the path');
+    if (/%(2f|5c|2e|25|7f|[01][0-9a-f]|c[01]|e0%[89]|f0%8)|%(?![0-9a-f]{2})|\/\/|;|\/(\.|%20)+(\/|$)/i.test(u.pathname)) fail('denied', 'unusual characters in the path');
     const ok = s.paths.some((p) => u.pathname === p || u.pathname.startsWith(p.endsWith('/') ? p : `${p}/`));
     if (!ok) fail('denied', `path ${u.pathname} is not allowed for this secret`);
   }
@@ -315,8 +321,9 @@ function rootOnly(file) {
 // Paths can hide inside an argument: --config=/x, -C/x, @/x, a:/x. Commands run in /, so relative names count from there.
 function pathsIn(arg) {
   const out = new Set([arg]);
-  for (const p of arg.split(/[=:,;\s"']+/)) {
+  for (const p of arg.split(/[^\p{L}\p{N}._/@+~%-]+/u)) {
     if (p.includes('/')) out.add(p);
+    for (let i = p.indexOf('@'); i >= 0; i = p.indexOf('@', i + 1)) out.add(p.slice(i + 1));
     if (/^[-@]/.test(p)) for (let i = 1; i <= Math.min(p.indexOf('/'), 64); i++) out.add(p.slice(i));
   }
   if (out.size > 500) fail('denied', 'too many paths in one argument');
@@ -325,6 +332,7 @@ function pathsIn(arg) {
 // For something that does not exist (an API route, for example) the nearest folder that does exist counts,
 // or an agent could create the file just after this check.
 function safePath(file) {
+  if (/^\/+(proc|sys|dev)(\/|$)/.test(file)) return false; // shows other commands and their secrets
   for (let p = file; ; p = path.dirname(p)) {
     try { return rootOnly(p); } catch (e) {
       if (!['ENOENT', 'ENOTDIR', 'ENAMETOOLONG'].includes(e.code) || p === '/') throw e;
@@ -347,9 +355,9 @@ function checkCommand(s, argv) {
 const needsApproval = (s, kind, method) => (s.approve === 'always'
   || (s.approve === 'writes' && !(kind === 'http' && ['GET', 'HEAD'].includes(method))));
 
-// Text from agents is shown in the owner's terminal: neutralise control and direction-changing characters.
-const printable = (s) => String(s).replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/g,
-  (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+// Text from agents is shown in the owner's terminal: make every control, invisible and direction-changing character visible.
+const printable = (s) => String(s).replace(/[\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]|(?! )\p{Zs}/gu,
+  (c) => `\\u${c.codePointAt(0).toString(16).padStart(4, '0')}`);
 
 module.exports = {
   VaultError, fail, deriveKey, newKdf, seal, unseal, parseTotp, totp, fieldsOf, expand, makeRedactor, sensitiveValues,

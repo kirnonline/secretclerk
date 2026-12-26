@@ -432,3 +432,18 @@ test('limits: refusals, long requests, too many at once, too many per minute, lo
   for (let i = 0; i < 300; i++) { try { x.vault.begin('bot')(); } catch { /* the limit */ } }
   await assert.rejects(x.use('http', 'k', { url: `${x.origin}/` }), /300 requests in a minute/);
 });
+
+test('second break-in round: paths, screen, servers that switch protocol, refused proxy requests are logged', async (t) => {
+  const s = core.normaliseSecret({ type: 'key', value: 'made-up-key-1', origins: ['https://a.test'], headers: ['X: {{value}}'], paths: ['/v1'] });
+  for (const p of ['/v1/%c0%ae%c0%ae/admin', '/v1/%20../admin', '/v1/%09../admin', '/v1/..%20/admin', '/v1/%zz']) assert.throws(() => core.checkHttp(s, { method: 'GET', url: `https://a.test${p}`, headers: [] }), code('denied'), p);
+  for (const p of ['/v1/my%20file.txt', '/v1/%C4%8Daj', '/v1/a.b...c']) core.checkHttp(s, { method: 'GET', url: `https://a.test${p}`, headers: [] });
+  for (const a of ['(/proc/1/environ', '/dev/stdin', 'x=b@/tmp/x', '[/tmp/x]']) assert.throws(() => core.checkCommand({ commands: [['/bin/echo', '*']] }, ['/bin/echo', a]), code('denied'), a);
+  for (const c of ['\u00ad', '\u061c', '\u2800', '\u00a0', '\u{e0041}']) assert.ok(!core.printable(`a${c}`).includes(c)); assert.equal(core.printable('\u010daj z mlekom'), '\u010daj z mlekom');
+  const x = await setup(t);
+  const web = http.createServer((q) => { q.socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n'); }).listen(0, '127.0.0.1'); await once(web, 'listening');
+  const proxy = createProxy(x.vault).listen(0, '127.0.0.1'); await once(proxy, 'listening'); t.after(() => { web.close(); web.closeAllConnections(); proxy.close(); proxy.closeAllConnections(); });
+  await x.put('k', { origins: [`http://127.0.0.1:${web.address().port}`], headers: ['X-Key: {{value}}'] });
+  const t0 = Date.now(); await assert.rejects(x.use('http', 'k', { url: `http://127.0.0.1:${web.address().port}/` }), /another protocol/); assert.ok(Date.now() - t0 < 2000);
+  assert.equal((await fetch(`http://127.0.0.1:${proxy.address().port}/other/x`, { headers: { authorization: `Bearer ${x.token}` } })).status, 403);
+  const log = JSON.stringify(await x.owner.call('log')); assert.match(log, /local address/); assert.match(log, /"other"/);
+});

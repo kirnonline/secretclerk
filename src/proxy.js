@@ -8,6 +8,7 @@ const { AGENT_HEADERS, VaultError } = require('./core');
 
 const BODY_LIMIT = 10 * 1024 * 1024;
 const BODIES_ALL = 40e6; // of all requests together, so that large ones cannot fill the memory
+const BODIES_AGENT = 20e6;
 const APPROVAL_WAIT = 5 * 60e3;
 const STATUS = { auth: 401, denied: 403, pending: 503, locked: 503, busy: 429, large: 413, path: 404, error: 502 };
 const failAs = (code, message) => { throw new VaultError(code, message); };
@@ -30,25 +31,35 @@ async function readBody(req, count) {
 }
 
 function createProxy(vault) {
-  let held = 0;
+  let held = 0; const heldBy = new Map();
 
   async function handle(req, res) {
     const token = tokenOf(req.headers);
     if (!vault.key) failAs('locked', 'the vault is locked. The owner has to run: secretclerk unlock');
     const agent = vault.who(token);
     const m = /^\/([a-z0-9][a-z0-9._-]*)(\/.*)$/.exec(req.url) || failAs('path', 'the address must look like /SECRET-NAME/path');
-    const secret = vault.access(agent, m[1]);
-    if (secret.origins.length !== 1) failAs('denied', 'the proxy works only for secrets with exactly one origin');
     const end = vault.begin(agent);
     res.once('close', end); // when the answer is delivered or the program hung up
+    let secret;
+    try {
+      secret = vault.access(agent, m[1]);
+      if (secret.origins.length !== 1) failAs('denied', 'the proxy works only for secrets with exactly one origin');
+    } catch (e) {
+      vault.audit({ event: 'denied', agent, secret: m[1].slice(0, 63), what: 'local address', why: e.message });
+      throw e;
+    }
     const stop = new AbortController();
     const gone = new Promise((r) => { res.once('close', () => { stop.abort(new Error('the program hung up')); r(); }); });
     let mine = 0;
-    res.once('close', () => { held -= mine; });
+    res.once('close', () => {
+      held -= mine;
+      const left = (heldBy.get(agent) || 0) - mine;
+      if (left > 0) heldBy.set(agent, left); else heldBy.delete(agent);
+    });
     const body = await readBody(req, (n) => {
       if (res.destroyed) return;
-      if (held + n > BODIES_ALL) failAs('busy', 'too many large requests at the same time');
-      mine += n; held += n;
+      if (held + n > BODIES_ALL || (heldBy.get(agent) || 0) + n > BODIES_AGENT) failAs('busy', 'too many large requests at the same time');
+      mine += n; held += n; heldBy.set(agent, (heldBy.get(agent) || 0) + n);
     });
     const injected = secret.headers.map((h) => h.split(':')[0].toLowerCase());
     // Other headers are dropped, not refused: programs send many of their own.

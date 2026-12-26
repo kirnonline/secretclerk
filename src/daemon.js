@@ -70,7 +70,7 @@ class Vault {
         this.logBytes = null;
       }
     } catch (e) { if (e.code !== 'ENOENT') throw e; }
-    fs.appendFileSync(this.logFile, `${JSON.stringify({ time: new Date().toISOString(), ...entry })}\n`, { mode: 0o600 });
+    fs.appendFileSync(this.logFile, `${JSON.stringify({ time: new Date().toISOString(), ...entry }).replace(/secretclerk_[\w-]{43}/g, '[agent token]')}\n`, { mode: 0o600 });
   }
   readLog(count) {
     let lines = [];
@@ -502,6 +502,8 @@ function request({ url, method, headers, body, ca, jar, stream }) {
     });
     if (stream) req.setTimeout(QUIET, () => req.destroy(new Error('the server sent nothing for 30 minutes')));
     req.on('error', reject);
+    req.on('upgrade', (res, socket) => { socket.destroy(); reject(new Error('the server wanted to switch to another protocol')); });
+    req.on('close', () => { if (!req.res) reject(new Error('the server closed the connection')); });
     req.end(body && body.length ? body : undefined);
   });
 }

@@ -101,7 +101,8 @@ Log files are kept for 90 days. When they reach 200 MB, agents have to wait unti
 
 ## Tests
 
-    node --test test/
+    node --test test/secretclerk.test.js
+    node test/attack.js 30             # random attacks on a throwaway vault, for 30 seconds
 
 ## Uninstall
 
