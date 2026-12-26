@@ -1,6 +1,6 @@
 ---
 name: secretclerk
-description: Use API keys, tokens and website logins through secretclerk without seeing them. Use when a task needs a credential, a call to an API that needs a login, or when an secretclerk command fails or waits for approval.
+description: Use API keys, tokens and website logins through secretclerk without seeing them. Use when a task needs a credential, a call to an API that needs a login, or when a secretclerk command fails or waits for approval.
 ---
 
 secretclerk holds the secret and does the authenticated part; you get the answer with the secret blanked out.
